@@ -31,6 +31,7 @@ public class SwiftFlutterCallkitIncomingPlugin: NSObject, FlutterPlugin, CXProvi
     
     private var streamHandlers: WeakArray<EventCallbackHandler> = WeakArray([])
     
+    private var pendingIncomingCalls = [Call]()
     private var callManager: CallManager
     
     private var sharedProvider: CXProvider? = nil
@@ -271,56 +272,11 @@ public class SwiftFlutterCallkitIncomingPlugin: NSObject, FlutterPlugin, CXProvi
     }
     
     @objc public func showCallkitIncoming(_ data: Data, fromPushKit: Bool, onError: ((Error?) -> Void)? = nil) {
-        self.isFromPushKit = fromPushKit
-        if(fromPushKit){
-            self.data = data
-        }
-        
-        if(data.isShowMissedCallNotification){
-            CallkitNotificationManager.shared.addNotificationCategory(data.missedNotificationCallbackText)
-        }
-        
-        var handle: CXHandle?
-        handle = CXHandle(type: self.getHandleType(data.handleType), value: data.getEncryptHandle())
-        
-        let callUpdate = CXCallUpdate()
-
-        callUpdate.remoteHandle = handle
-        callUpdate.supportsDTMF = data.supportsDTMF
-        callUpdate.supportsHolding = data.supportsHolding
-        callUpdate.supportsGrouping = data.supportsGrouping
-        callUpdate.supportsUngrouping = data.supportsUngrouping
-        callUpdate.hasVideo = data.type > 0 ? true : false
-        callUpdate.localizedCallerName = data.nameCaller
-        
-        initCallkitProvider(data)
-        
-        // Guard against malformed UUID — see CallManager.swift:startCall for rationale.
-        guard let uuid = UUID(uuidString: data.uuid) else {
-            NSLog("[CallkitIncoming] showIncomingCall(no PushKit): invalid UUID '\(data.uuid)' — ignored")
-            return
-        }
-        
-        // Do NOT configure the audio session before reportNewIncomingCall.
-        // When maximumCallsPerCallGroup == 1 and a call is already active, iOS
-        // rejects the new call (error != nil). Re-activating the shared
-        // AVAudioSession up front would, in that rejected case, still interrupt
-        // the active call's audio (e.g. WebRTC breakage). Configure it only once
-        // the call is successfully reported, matching the fromPushKit variant.
-        self.sharedProvider?.reportNewIncomingCall(with: uuid, update: callUpdate) { error in
-            if(error == nil) {
-                self.configureAudioSession()
-                let call = Call(uuid: uuid, data: data)
-                call.handle = data.handle
-                self.callManager.addCall(call)
-                self.sendEvent(SwiftFlutterCallkitIncomingPlugin.ACTION_CALL_INCOMING, data.toJSON())
-                self.endCallNotExist(data)
-            } else {
-                onError?(error)
-            }
-        }
+        showCallkitIncoming(data, fromPushKit: fromPushKit, reported: { error in
+            if let error = error { onError?(error) }
+        })
     }
-    
+
     @objc public func showCallkitIncoming(_ data: Data, fromPushKit: Bool) {
         self.showCallkitIncoming(data, fromPushKit: fromPushKit, onError: nil)
     }
@@ -331,6 +287,12 @@ public class SwiftFlutterCallkitIncomingPlugin: NSObject, FlutterPlugin, CXProvi
 
     // Same as the completion variant, but hands over CallKit's error, e.g. a call filtered by Focus.
     @objc public func showCallkitIncoming(_ data: Data, fromPushKit: Bool, reported: @escaping (Error?) -> Void) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async {
+                self.showCallkitIncoming(data, fromPushKit: fromPushKit, reported: reported)
+            }
+            return
+        }
         self.isFromPushKit = fromPushKit
         if(fromPushKit){
             self.data = data
@@ -363,20 +325,51 @@ public class SwiftFlutterCallkitIncomingPlugin: NSObject, FlutterPlugin, CXProvi
             return
         }
         
-        self.sharedProvider?.reportNewIncomingCall(with: uuid, update: callUpdate) { error in
-            if(error == nil) {
+        let call = Call(uuid: uuid, data: data)
+        call.handle = data.handle
+        pendingIncomingCalls.append(call)
+        sharedProvider?.reportNewIncomingCall(with: uuid, update: callUpdate) { error in
+            let finish = {
+                defer { reported(error) }
+                guard let index = self.pendingIncomingCalls.firstIndex(where: { $0 === call }) else { return }
+                self.pendingIncomingCalls.remove(at: index)
+                guard error == nil else { return }
+                if call.hasEnded {
+                    self.sharedProvider?.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+                    return
+                }
                 self.configureAudioSession()
-                let call = Call(uuid: uuid, data: data)
-                call.handle = data.handle
                 self.callManager.addCall(call)
                 self.sendEvent(SwiftFlutterCallkitIncomingPlugin.ACTION_CALL_INCOMING, data.toJSON())
                 self.endCallNotExist(data)
             }
-            reported(error)
+            if Thread.isMainThread { finish() } else { DispatchQueue.main.async(execute: finish) }
         }
     }
-    
-    
+
+    /// Ends only the unanswered incoming call identified by the remote signaling event.
+    @objc public func endRingingCallRemotely(_ uuid: UUID) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.endRingingCallRemotely(uuid) }
+            return
+        }
+        let pending = pendingIncomingCalls.filter { $0.uuid == uuid }
+        for call in pending { call.endCall() }
+
+        if let call = callManager.callWithUUID(uuid: uuid) {
+            guard !call.isOutGoing, !call.data.isAccepted, !call.hasConnected, !call.hasEnded else { return }
+            call.endCall()
+            callManager.removeCall(call)
+            sharedProvider?.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+        } else if pending.isEmpty {
+            return
+        }
+        if let data = data, UUID(uuidString: data.uuid) == uuid {
+            self.data = nil
+            isFromPushKit = false
+        }
+    }
+
     @objc public func startCall(_ data: Data, fromPushKit: Bool) {
         self.isFromPushKit = fromPushKit
         if(fromPushKit){
@@ -541,6 +534,7 @@ public class SwiftFlutterCallkitIncomingPlugin: NSObject, FlutterPlugin, CXProvi
         guard let call = self.callManager.callWithUUID(uuid: uuid) else {
             return
         }
+        call.endCall()
         self.showMissedCallNotification(data)
         sendEvent(SwiftFlutterCallkitIncomingPlugin.ACTION_CALL_TIMEOUT, data.toJSON())
         self.clearCallStateSlots(for: uuid)
@@ -674,6 +668,7 @@ public class SwiftFlutterCallkitIncomingPlugin: NSObject, FlutterPlugin, CXProvi
     }
 
     public func providerDidReset(_ provider: CXProvider) {
+        pendingIncomingCalls.removeAll()
         for call in self.callManager.calls {
             call.endCall()
         }
